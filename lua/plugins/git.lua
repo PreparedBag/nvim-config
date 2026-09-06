@@ -4,6 +4,25 @@ local LOG_LIMIT = 300
 local SEP = "\31"
 local LOG_PRETTY = "--pretty=%h" .. SEP .. "%d" .. SEP .. "%s" .. SEP .. "%cr" .. SEP .. "%an"
 
+local SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+
+local function with_spinner(label, fn)
+    local uv = vim.uv or vim.loop
+    local frame = 1
+    local timer = uv.new_timer()
+    local id = "git_spinner"
+
+    timer:start(0, 100, vim.schedule_wrap(function()
+        vim.notify(SPINNER_FRAMES[frame] .. " " .. label, vim.log.levels.INFO, { id = id, title = "git" })
+        frame = (frame % #SPINNER_FRAMES) + 1
+    end))
+
+    fn(function()
+        timer:stop()
+        timer:close()
+    end)
+end
+
 local function notify(msg, level)
     if not msg or msg == "" then
         return
@@ -26,7 +45,29 @@ local function git_guard(fn)
     end
 end
 
+-- ---------------------------------------------------------------
+-- Busy guard - prevents two git processes touching the same repo
+-- (and the same .git/index.lock) at once. run() sets/clears this
+-- around its own async call; capture() and smart_push's direct
+-- rebase call only check it, since they either block the main
+-- thread themselves (capture) or are the one other place that
+-- talks to git outside run() (smart_push's rebase step).
+-- ---------------------------------------------------------------
+
+local git_busy = false
+
+local function busy_guard()
+    if git_busy then
+        notify("Another git operation is already running - please wait", vim.log.levels.WARN)
+        return false
+    end
+    return true
+end
+
 local function capture(args, cwd)
+    if not busy_guard() then
+        return "", 1
+    end
     local res = vim.system(vim.list_extend({ "git" }, args), {
         text = true,
         cwd = cwd or buf_root(),
@@ -48,7 +89,13 @@ local function make_askpass(password)
     end
 end
 
-local function run(args, cwd, password, on_success)
+local function run(args, cwd, password, on_success, on_done)
+    if not busy_guard() then
+        if on_done then on_done(false) end
+        return
+    end
+    git_busy = true
+
     local env = { GIT_TERMINAL_PROMPT = "0" }
     local cleanup = function() end
     cwd = cwd or buf_root()
@@ -59,26 +106,29 @@ local function run(args, cwd, password, on_success)
         env.SSH_ASKPASS_REQUIRE = "force"
         env.DISPLAY = os.getenv("DISPLAY") or ":0"
     end
-    notify("git " .. table.concat(args, " "))
+    -- notify("git " .. table.concat(args, " "))
     vim.system(vim.list_extend({ "git" }, args), {
         text = true,
         cwd = cwd,
         env = env,
     }, function(res)
         vim.schedule(function()
+            git_busy = false
             cleanup()
             local out = (res.stdout or "") .. (res.stderr or "")
-            notify(
-                out ~= "" and out or "ok",
-                res.code == 0 and vim.log.levels.INFO or vim.log.levels.ERROR
-            )
+            notify(out ~= "" and out or "ok", res.code == 0 and vim.log.levels.INFO or vim.log.levels.ERROR)
             if res.code == 0 then
                 vim.cmd("checktime")
-                if on_success then
-                    on_success()
-                end
+                if on_success then on_success() end
             end
+            if on_done then on_done(res.code == 0) end
         end)
+    end)
+end
+
+local function run_with_spinner(args, cwd, password, label, on_success)
+    with_spinner(label, function(stop)
+        run(args, cwd, password, on_success, stop)
     end)
 end
 
@@ -90,7 +140,7 @@ local function run_auth(args, root, title, on_success)
     local ok, pw = pcall(vim.fn.inputsecret, title .. ": Enter Password (Esc to cancel): ")
     vim.cmd("redraw")
     if not ok or pw == "" then
-        notify("cancelled", vim.log.levels.WARN)
+        notify("Cancelled", vim.log.levels.WARN)
         return
     end
     run(args, root, pw, on_success)
@@ -172,8 +222,7 @@ local function checkout_file_picker(root, ref)
                 utils.confirm_dialog(title, paths, function()
                     local args = { "restore", "--source=" .. ref, "--staged", "--worktree", "--" }
                     vim.list_extend(args, paths)
-                    run(args, root)
-                    vim.schedule(function() vim.cmd("checktime") end)
+                    run_with_spinner(args, root, nil, "Restoring " .. n .. " file(s)...")
                 end)
             end)
             return true
@@ -310,7 +359,7 @@ local function log_picker(root, ref)
                 local entry = state.get_selected_entry()
                 actions.close(bufnr)
                 if not entry then return end
-                run({ "checkout", entry.value }, root)
+                run_with_spinner({ "checkout", entry.value }, root, nil, "Checking out " .. entry.value .. "...")
             end)
             map("n", "c", function(bufnr)
                 local entry = state.get_selected_entry()
@@ -378,7 +427,7 @@ local function file_history_picker(root, path)
     local display_path = vim.fn.fnamemodify(path, ":.")
 
     local git_command = { "git", "log", "--all", LOG_PRETTY, "--decorate=short", "--abbrev-commit",
-    "--max-count=" .. LOG_LIMIT, "--", path }
+        "--max-count=" .. LOG_LIMIT, "--", path }
 
     local file_diff_previewer = previewers.new_buffer_previewer({
         title = "Diff: " .. display_path,
@@ -409,8 +458,10 @@ local function file_history_picker(root, path)
                 actions.close(bufnr)
                 if not entry then return end
                 ask("Checkout this version of '" .. path .. "' from " .. entry.value .. "?", function()
-                    run({ "restore", "--source=" .. entry.value, "--staged", "--worktree", "--", path }, root)
-                    vim.schedule(function() vim.cmd("checktime") end)
+                    run_with_spinner(
+                        { "restore", "--source=" .. entry.value, "--staged", "--worktree", "--", path },
+                        root, nil, "Restoring " .. path .. "..."
+                    )
                 end, true)
             end)
             return true
@@ -421,7 +472,7 @@ end
 local function file_history(root)
     local file = vim.fn.expand("%:p")
     if file == "" then
-        notify("no file in this buffer", vim.log.levels.ERROR)
+        notify("No file in this buffer", vim.log.levels.ERROR)
         return
     end
     file_history_picker(root, file)
@@ -469,14 +520,15 @@ local function branch_picker(root)
                 local entry = state.get_selected_entry()
                 actions.close(bufnr)
                 if not entry then return end
-                run({ "checkout", short_name(entry) }, root)
+                local name = short_name(entry)
+                run_with_spinner({ "checkout", name }, root, nil, "Checking out " .. name .. "...")
             end)
             map("n", "m", function(bufnr)
                 local entry = state.get_selected_entry()
                 if not entry then return end
                 local ref = entry[1]
                 actions.close(bufnr)
-                run({ "merge", ref }, root)
+                run_with_spinner({ "merge", ref }, root, nil, "Merging " .. ref .. "...")
             end, { desc = "merge" })
             map("n", "d", function(bufnr)
                 local entry = state.get_selected_entry()
@@ -538,14 +590,14 @@ local function stash_picker(root)
                 local entry = state.get_selected_entry()
                 actions.close(bufnr)
                 if not entry then return end
-                run({ "stash", "apply", entry.value }, root)
+                run_with_spinner({ "stash", "apply", entry.value }, root, nil, "Applying " .. entry.value .. "...")
             end)
             map("n", "p", function(bufnr)
                 local entry = state.get_selected_entry()
                 if not entry then return end
                 local stash = entry.value
                 actions.close(bufnr)
-                run({ "stash", "pop", stash }, root)
+                run_with_spinner({ "stash", "pop", stash }, root, nil, "Popping " .. stash .. "...")
             end, { desc = "pop" })
             map("n", "d", function(bufnr)
                 local entry = state.get_selected_entry()
@@ -758,6 +810,10 @@ local function status_diff_previewer()
 end
 
 local function status_picker(root)
+    if not busy_guard() then
+        return
+    end
+
     local pickers = require("telescope.pickers")
     local state = require("telescope.actions.state")
     local conf = require("telescope.config").values
@@ -826,22 +882,23 @@ local function status_picker(root)
                 ask("Stash message: ", function(msg)
                     local args = { "stash", "push", "-m", msg, "--" }
                     vim.list_extend(args, paths)
-                    run(args, root)
-                    vim.schedule(function()
-                        if vim.api.nvim_buf_is_valid(bufnr) then
-                            picker:refresh(status_finder(root), { reset_prompt = false })
-                        end
+                    run(args, root, nil, function()
+                        vim.schedule(function()
+                            if vim.api.nvim_buf_is_valid(bufnr) then
+                                state.get_current_picker(bufnr):refresh(status_finder(root), { reset_prompt = false })
+                            end
+                        end)
                     end)
                 end)
             end, { desc = "stash_selected" })
             map("n", "S", function(bufnr)
-                local picker = state.get_current_picker(bufnr)
                 ask("Stash message: ", function(msg)
-                    run({ "stash", "push", "-m", msg }, root)
-                    vim.schedule(function()
-                        if vim.api.nvim_buf_is_valid(bufnr) then
-                            picker:refresh(status_finder(root), { reset_prompt = false })
-                        end
+                    run({ "stash", "push", "-m", msg }, root, nil, function()
+                        vim.schedule(function()
+                            if vim.api.nvim_buf_is_valid(bufnr) then
+                                state.get_current_picker(bufnr):refresh(status_finder(root), { reset_prompt = false })
+                            end
+                        end)
                     end)
                 end)
             end, { desc = "stash_all" })
@@ -850,62 +907,10 @@ local function status_picker(root)
     }):find()
 end
 
-local function rebase_push(root)
-    local branch = capture({ "branch", "--show-current" }, root)
-    if branch == "" then
-        notify("not on a branch (detached HEAD)", vim.log.levels.ERROR)
-        return
-    end
-
-    local rebase_res = vim.system({ "git", "rebase", "origin/" .. branch }, { text = true, cwd = root }):wait()
-
-    if rebase_res.code ~= 0 then
-        notify(
-            "Rebase failed - resolve conflicts manually, then run this again.\n"
-            .. (rebase_res.stderr ~= "" and rebase_res.stderr or rebase_res.stdout),
-            vim.log.levels.ERROR
-        )
-        vim.cmd("checktime")
-        return
-    end
-
-    vim.cmd("checktime")
-    run_auth({ "push", "--force-with-lease", "-u", "origin", "HEAD" }, root, "Push (rebased)")
-end
-
-local function rebase_push_with_fetch(root)
-    local branch = capture({ "branch", "--show-current" }, root)
-    if branch == "" then
-        notify("not on a branch (detached HEAD)", vim.log.levels.ERROR)
-        return
-    end
-
-    run_auth({ "fetch", "origin", branch }, root, "Fetch", function()
-        local rebase_res = vim.system({ "git", "rebase", "origin/" .. branch }, { text = true, cwd = root }):wait()
-
-        if rebase_res.code ~= 0 then
-            vim.schedule(function()
-                notify(
-                    "Rebase failed - resolve conflicts manually, then run this again.\n"
-                    .. (rebase_res.stderr ~= "" and rebase_res.stderr or rebase_res.stdout),
-                    vim.log.levels.ERROR
-                )
-                vim.cmd("checktime")
-            end)
-            return
-        end
-
-        vim.schedule(function()
-            vim.cmd("checktime")
-            run_auth({ "push", "--force-with-lease", "-u", "origin", "HEAD" }, root, "Push (rebased)")
-        end)
-    end)
-end
-
 local function smart_push(root)
     local branch = capture({ "branch", "--show-current" }, root)
     if branch == "" then
-        notify("not on a branch (detached HEAD)", vim.log.levels.ERROR)
+        notify("Not on a branch (detached HEAD)", vim.log.levels.ERROR)
         return
     end
 
@@ -917,7 +922,17 @@ local function smart_push(root)
         return
     end
 
+    -- Rebase step bypasses run()/capture() (it's a plain :wait() call),
+    -- so it needs its own guard check. Blocking, not async - a spinner
+    -- here wouldn't actually animate, since the timer that drives it
+    -- can't fire until this call returns.
+    if not busy_guard() then
+        return
+    end
+    git_busy = true
+
     local rebase_res = vim.system({ "git", "rebase", "origin/" .. branch }, { text = true, cwd = root }):wait()
+    git_busy = false
 
     if rebase_res.code ~= 0 then
         notify(
@@ -936,15 +951,14 @@ end
 local function discard_file(root)
     local file = vim.fn.expand("%:p")
     if file == "" then
-        notify("no file in this buffer", vim.log.levels.ERROR)
+        notify("No file in this buffer", vim.log.levels.ERROR)
         return
     end
     local rel = vim.fn.fnamemodify(file, ":.")
     ask("Restore '" .. rel .. "' from HEAD?", function()
-        run({ "restore", "--staged", "--worktree", "--", file }, root)
-        vim.schedule(function()
-            vim.cmd("edit!")
-        end)
+        run_with_spinner({ "restore", "--staged", "--worktree", "--", file }, root, nil,
+            "Restoring " .. rel .. "...",
+            function() vim.cmd("edit!") end)
     end, true)
 end
 
@@ -954,13 +968,13 @@ local function discard_all(root)
         { "Discard all tracked changes", "Discard tracked changes + remove untracked files", "Cancel" },
         function(choice)
             if choice == "Discard all tracked changes" then
-                run({ "restore", "--staged", "--worktree", "--", "." }, root)
-                vim.schedule(function() vim.cmd("checktime") end)
+                run_with_spinner({ "restore", "--staged", "--worktree", "--", "." }, root, nil,
+                    "Restoring all files...")
             elseif choice == "Discard tracked changes + remove untracked files" then
                 local preview = vim.fn.systemlist({ "git", "-C", root, "clean", "-fdn" })
                 if #preview == 0 then
-                    run({ "restore", "--staged", "--worktree", "--", "." }, root)
-                    vim.schedule(function() vim.cmd("checktime") end)
+                    run_with_spinner({ "restore", "--staged", "--worktree", "--", "." }, root, nil,
+                        "Restoring all files...")
                     return
                 end
                 local files = {}
@@ -968,9 +982,13 @@ local function discard_all(root)
                     table.insert(files, (line:gsub("^Would remove ", "")))
                 end
                 utils.confirm_dialog("Will also permanently delete", files, function()
-                    run({ "restore", "--staged", "--worktree", "--", "." }, root)
-                    run({ "clean", "-fd" }, root)
-                    vim.schedule(function() vim.cmd("checktime") end)
+                    with_spinner("Restoring and cleaning...", function(stop)
+                        run({ "restore", "--staged", "--worktree", "--", "." }, root, nil, function()
+                            run({ "clean", "-fd" }, root, nil, nil, stop)
+                        end, function(ok)
+                            if not ok then stop() end
+                        end)
+                    end)
                 end)
             end
         end

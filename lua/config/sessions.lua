@@ -229,7 +229,7 @@ local NAME_COL_WIDTH = 28
 local function session_display(entry)
     local text = string.format("%-" .. NAME_COL_WIDTH .. "s  %s", entry.name, entry.cwd)
     return text, {
-        { { 0, #entry.name }, "Identifier" },
+        { { 0, #entry.name },            "Identifier" },
         { { NAME_COL_WIDTH + 2, #text }, "Comment" },
     }
 end
@@ -289,6 +289,23 @@ local function session_picker()
                     vim.cmd("silent! source " .. vim.fn.fnameescape(entry.value))
                 end)
             end)
+
+            map("n", "n", function(bufnr)
+                local entry = state.get_selected_entry()
+                if not entry then return end
+                local picker = state.get_current_picker(bufnr)
+
+                vim.ui.input({ prompt = "Session name: " }, function(new_name)
+                    if not new_name or new_name == "" then return end
+                    local names = load_names()
+                    names[entry.value] = new_name
+                    save_names(names)
+                    if entry.value == session_file() then
+                        update_session_name()
+                    end
+                    picker:refresh(make_finder(), { reset_prompt = false })
+                end)
+            end, { desc = "Rename Session" })
 
             map({ "i", "n" }, "<C-d>", function(bufnr)
                 local entry = state.get_selected_entry()
