@@ -30,15 +30,25 @@ return {
         local dapui = require('dapui')
         local dapvt = require('nvim-dap-virtual-text')
 
+        -- `server` picks the backend: 'jlink' (default when omitted) or 'openocd'.
         local presets = {
             ['STM32L433CC'] = {
+                server    = 'jlink',
                 device    = 'STM32L433CC',
                 interface = 'SWD',
                 speed     = '4000',
                 gdb_port  = 2331,
             },
+            ['STM32G071RB'] = {
+                server      = 'openocd',
+                openocd_cfg = { 'interface/stlink.cfg', 'target/stm32g0x.cfg' },
+                interface   = "stlink",
+                speed       = '2000',
+                gdb_port    = 3333,
+            },
             -- Add more to enable the picker, e.g.:
             -- ['NAME'] = {
+            --     server = 'jlink',
             --     device = 'DEVICE',
             --     interface = 'SWD',
             --     speed = '4000',
@@ -50,6 +60,10 @@ return {
         local selected_elf = nil -- path to ELF being debugged
         local I, W, E = vim.log.levels.INFO, vim.log.levels.WARN, vim.log.levels.ERROR
         local function notify(msg, lvl) vim.notify(msg, lvl or I) end
+
+        -- GDB server job state (shared by flash/recover/start/stop below)
+        local jlink_job = nil
+        local server_ready = false
 
         -- Resolve `active`: project file > single preset > picker.
         local function resolve_config(cb)
@@ -69,14 +83,113 @@ return {
                 return
             end
 
-            local utils = require('config.project')
+            table.sort(names)
 
-            utils.select("Debug Target: ", names, function(choice)
+            vim.ui.select(names, { prompt = 'Debug Target: ' }, function(choice)
                 if not choice then return end
                 active = available[choice]
                 notify('DAP config: ' .. choice)
                 if cb then cb() end
             end)
+        end
+
+        -- ========================================================================
+        -- 1. BACKENDS  (J-Link / OpenOCD)
+        --    Each returns the commands for: GDB server, flash, recover.
+        --    flash_cmd / recover_cmd return: cmd, cleanup_fn (or nil on failure)
+        -- ========================================================================
+        local function jlink_exe(cfg, script_path, script_body)
+            local f = io.open(script_path, 'w')
+            if not f then return nil end
+            f:write(script_body)
+            f:close()
+
+            local cmd = {
+                'JLinkExe', '-device', cfg.device, '-if', cfg.interface,
+                '-speed', cfg.speed, '-autoconnect', '1', '-CommandFile', script_path,
+            }
+            return cmd, function() os.remove(script_path) end
+        end
+
+        local function openocd_base(cfg)
+            local cmd = { 'openocd' }
+            for _, file in ipairs(cfg.openocd_cfg or {}) do
+                vim.list_extend(cmd, { '-f', file })
+            end
+            if cfg.speed and cfg.speed ~= '' then
+                vim.list_extend(cmd, { '-c', 'adapter speed ' .. cfg.speed })
+            end
+            return cmd
+        end
+
+        local backends = {
+            jlink = {
+                label         = 'J-Link',
+                ready_pattern = 'Waiting for GDB connection',
+                reset_cmd     = 'monitor reset', -- J-Link reset also halts
+                exclusive     = false,
+                stderr_filter = nil,             -- report all stderr
+
+                server_cmd    = function(cfg)
+                    return {
+                        'JLinkGDBServer',
+                        '-device', cfg.device,
+                        '-if', cfg.interface,
+                        '-speed', cfg.speed,
+                        '-port', tostring(cfg.gdb_port),
+                    }
+                end,
+
+                flash_cmd     = function(cfg, elf)
+                    local body = ('erase\nloadfile %s\nreset\ngo\nexit\n'):format(elf)
+                    return jlink_exe(cfg, '/tmp/jlink_flash.jlink', body)
+                end,
+
+                recover_cmd   = function(cfg)
+                    -- reset (halts), then go (resume)
+                    return jlink_exe(cfg, '/tmp/jlink_recover.jlink', 'r\ng\nexit\n')
+                end,
+            },
+
+            openocd = {
+                label         = 'OpenOCD',
+                ready_pattern = 'Listening on port %d+ for gdb connections',
+                reset_cmd     = 'monitor reset halt', -- plain `reset` would let it run
+                exclusive     = true,                 -- only one openocd can own the probe
+                stderr_filter = 'Error',              -- openocd logs everything to stderr
+
+                server_cmd    = function(cfg)
+                    local cmd = openocd_base(cfg)
+                    vim.list_extend(cmd, { '-c', 'gdb_port ' .. tostring(cfg.gdb_port) })
+                    return cmd
+                end,
+
+                flash_cmd     = function(cfg, elf)
+                    local cmd = openocd_base(cfg)
+                    vim.list_extend(cmd, { '-c', ('program {%s} verify reset exit'):format(elf) })
+                    return cmd, function() end
+                end,
+
+                recover_cmd   = function(cfg)
+                    local cmd = openocd_base(cfg)
+                    vim.list_extend(cmd, { '-c', 'init', '-c', 'reset run', '-c', 'shutdown' })
+                    return cmd, function() end
+                end,
+            },
+        }
+
+        local function backend()
+            local name = (active and active.server) or 'jlink'
+            return backends[name] or backends.jlink
+        end
+
+        -- True if the probe is held by a running server that won't share it.
+        local function probe_busy(be)
+            if be.exclusive and jlink_job then
+                notify(be.label .. ' server is using the probe — stop it first (<Leader>dq)', W)
+                return true
+            end
+            return false
         end
 
         -- ========================================================================
@@ -289,7 +402,7 @@ return {
 
         dap.configurations.c = {
             {
-                name = 'J-Link (STM32 via cpptools)',
+                name = 'STM32 (GDB server via cpptools)',
                 type = 'cppdbg',
                 request = 'launch',
                 program = function()
@@ -319,9 +432,17 @@ return {
                 -- Runs AFTER the remote connection (miDebuggerServerAddress)
                 -- is actually established — setupCommands can fire too early
                 -- for `monitor` to be recognized yet.
-                postRemoteConnectCommands = {
-                    { text = 'monitor reset', description = 'Reset to vector before halting', ignoreFailures = true },
-                },
+                -- A function so the reset command follows the active backend
+                -- (nvim-dap only resolves functions on top-level fields).
+                postRemoteConnectCommands = function()
+                    return {
+                        {
+                            text = backend().reset_cmd,
+                            description = 'Reset to vector before halting',
+                            ignoreFailures = true,
+                        },
+                    }
+                end,
             },
         }
         dap.configurations.cpp = dap.configurations.c
@@ -354,7 +475,7 @@ return {
         end
 
         -- ========================================================================
-        -- Flash via JLinkExe (independent of the debug session)
+        -- Flash (independent of the debug session)
         -- ========================================================================
         local function flash_elf()
             if not active then
@@ -370,27 +491,24 @@ return {
                 return
             end
 
-            local script = '/tmp/jlink_flash.jlink'
-            local f = io.open(script, 'w')
-            if not f then
+            local be = backend()
+            if probe_busy(be) then return end
+
+            local cmd, cleanup = be.flash_cmd(active, selected_elf)
+            if not cmd then
                 notify('Cannot write flash script', E)
                 return
             end
-            f:write(('erase\nloadfile %s\nreset\ngo\nexit\n'):format(selected_elf))
-            f:close()
 
             notify('Flashing ' .. selected_elf .. '...')
             local out = {}
-            vim.fn.jobstart({
-                'JLinkExe', '-device', active.device, '-if', active.interface,
-                '-speed', active.speed, '-autoconnect', '1', '-CommandFile', script,
-            }, {
-                on_stdout = function(_, d)
-                    for _, l in ipairs(d or {}) do if l ~= '' then table.insert(out, l) end end
-                end,
-                on_stderr = function(_, d)
-                    for _, l in ipairs(d or {}) do if l ~= '' then table.insert(out, l) end end
-                end,
+            local function collect(_, d)
+                for _, l in ipairs(d or {}) do if l ~= '' then table.insert(out, l) end end
+            end
+
+            vim.fn.jobstart(cmd, {
+                on_stdout = collect,
+                on_stderr = collect,
                 on_exit = function(_, code)
                     if code == 0 then
                         notify('Flash complete!')
@@ -398,19 +516,17 @@ return {
                         local tail = table.concat({ unpack(out, math.max(1, #out - 8)) }, '\n')
                         notify('Flash failed (' .. code .. ')\n' .. tail, E)
                     end
-                    os.remove(script)
+                    cleanup()
                 end,
             })
         end
 
         -- ========================================================================
-        -- J-Link GDB Server: start (auto-launch) / stop (ordered teardown)
+        -- GDB Server: start (auto-launch) / stop (ordered teardown)
         -- ========================================================================
-        local jlink_job = nil
-        local server_ready = false
-
         local function launch_session()
             if dap.session() then return end -- already attached
+            dap.run(dap.configurations.c[1])
             dap.continue()
         end
 
@@ -429,31 +545,34 @@ return {
             end
 
             server_ready = false
-            local cmd = {
-                'JLinkGDBServer',
-                '-device', active.device,
-                '-if', active.interface,
-                '-speed', active.speed,
-                '-port', tostring(active.gdb_port),
-            }
+            local be = backend()
+            local cmd = be.server_cmd(active)
+            local port = active.gdb_port
+
+            -- fire-once: line can arrive fragmented or repeat.
+            -- Checked on both streams (JLinkGDBServer: stdout, OpenOCD: stderr).
+            local function check_ready(data)
+                for _, line in ipairs(data or {}) do
+                    if not server_ready and line:match(be.ready_pattern) then
+                        server_ready = true
+                        notify('GDB Server ready on :' .. port)
+                        -- JLinkGDBServer can misreport its own state if commanded
+                        -- too soon after this line; 500ms clears that window.
+                        vim.defer_fn(launch_session, 500)
+                    end
+                end
+            end
 
             jlink_job = vim.fn.jobstart(cmd, {
-                on_stdout = function(_, data)
-                    for _, line in ipairs(data or {}) do
-                        -- fire-once: line can arrive fragmented or repeat
-                        if not server_ready and line:match('Waiting for GDB connection') then
-                            server_ready = true
-                            notify('GDB Server ready on :' .. active.gdb_port)
-                            -- JLinkGDBServer can misreport its own state if commanded
-                            -- too soon after this line; 500ms clears that window.
-                            vim.defer_fn(launch_session, 500)
-                        end
-                    end
-                end,
+                on_stdout = function(_, data) check_ready(data) end,
                 on_stderr = function(_, data)
+                    check_ready(data)
                     local lines = {}
-                    for _, l in ipairs(data or {}) do if l ~= '' then table.insert(lines, l) end end
-                    if #lines > 0 then notify('J-Link: ' .. table.concat(lines, '\n'), W) end
+                    for _, l in ipairs(data or {}) do
+                        local wanted = not be.stderr_filter or l:match(be.stderr_filter)
+                        if l ~= '' and wanted then table.insert(lines, l) end
+                    end
+                    if #lines > 0 then notify(be.label .. ': ' .. table.concat(lines, '\n'), W) end
                 end,
                 on_exit = function(_, code)
                     jlink_job = nil
@@ -467,9 +586,9 @@ return {
 
             if not jlink_job or jlink_job <= 0 then
                 jlink_job = nil
-                notify('Failed to start GDB Server', E)
+                notify('Failed to start GDB Server (' .. cmd[1] .. ')', E)
             else
-                notify('Starting GDB Server...')
+                notify('Starting ' .. be.label .. ' GDB Server...')
             end
         end
 
@@ -525,32 +644,29 @@ return {
                 return
             end
 
-            local script = '/tmp/jlink_recover.jlink'
-            local f = io.open(script, 'w')
-            if not f then
+            local be = backend()
+            if probe_busy(be) then return end
+
+            local cmd, cleanup = be.recover_cmd(active)
+            if not cmd then
                 notify('Cannot write recover script', E)
                 return
             end
-            f:write('r\ng\nexit\n') -- reset (halts), then go (resume)
-            f:close()
 
             notify('Recovering target...')
-            vim.fn.jobstart({
-                'JLinkExe', '-device', active.device, '-if', active.interface,
-                '-speed', active.speed, '-autoconnect', '1', '-CommandFile', script,
-            }, {
+            vim.fn.jobstart(cmd, {
                 on_exit = function(_, code)
                     notify(code == 0 and 'Target recovered' or ('Recover failed (' .. code .. ')'),
                         code == 0 and I or E)
-                    os.remove(script)
+                    cleanup()
                 end,
             })
         end
 
         -- True restart: end the current cppdbg/gdb session and relaunch a
-        -- fresh one against the SAME still-running JLinkGDBServer. This goes
+        -- fresh one against the SAME still-running GDB server. This goes
         -- through the full launch sequence again — including
-        -- postRemoteConnectCommands' `monitor reset` — which is the one path
+        -- postRemoteConnectCommands' reset — which is the one path
         -- that's proven reliable. (Sending `monitor reset` ad-hoc through the
         -- live REPL is not: cppdbg's evaluate handler tries to treat it as a
         -- variable first, which fails, and the fallback to running it as a

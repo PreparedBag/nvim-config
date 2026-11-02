@@ -26,11 +26,26 @@ end
 local TEMPLATE = [[return {
     dap = {
         ['STM32L433CC'] = {
-            device    = 'stm32l433cc',
-            interface = 'swd',
+            server    = 'jlink',
+            device    = 'STM32L433CC',
+            interface = 'SWD',
             speed     = '4000',
             gdb_port  = 2331,
         },
+        ['STM32G071RB'] = {
+            server      = 'openocd',
+            openocd_cfg = { 'interface/stlink.cfg', 'target/stm32g0x.cfg' },
+            speed       = '2000',
+            gdb_port    = 3333,
+        },
+        -- Add more to enable the picker, e.g.:
+        -- ['NAME'] = {
+        --     server = 'jlink',
+        --     device = 'DEVICE',
+        --     interface = 'SWD',
+        --     speed = '4000',
+        --     gdb_port = 2331,
+        -- },
     },
     telescope = {
         extra_dirs = { },

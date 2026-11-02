@@ -33,12 +33,13 @@ end
 local function session_file(opts)
     opts = opts or {}
     local name = vim.fn.getcwd():gsub("[\\/:]+", "%%")
-    if opts.branch ~= false then
-        local branch = current_branch()
-        if branch and branch ~= "main" and branch ~= "master" then
-            name = name .. "%%" .. branch:gsub("[\\/:]+", "%%")
-        end
-    end
+    -- NOTE: uncomment for branch specific sessions
+    -- if opts.branch ~= false then
+    --     local branch = current_branch()
+    --     if branch and branch ~= "main" and branch ~= "master" then
+    --         name = name .. "%%" .. branch:gsub("[\\/:]+", "%%")
+    --     end
+    -- end
     return SESSIONS_DIR .. name .. ".vim"
 end
 
@@ -274,11 +275,17 @@ local function session_picker()
     end
 
     pickers.new({
+        -- OPTION: set to start in insert/normal
         initial_mode = "normal",
         prompt_title = "Sessions",
     }, {
         finder = make_finder(),
-        sorter = conf.generic_sorter({}),
+        sorter = require("telescope").extensions.fzf.native_fzf_sorter({
+            case_mode = "smart_case",
+            fuzzy = false,
+        }),
+        -- OPTION: set to fuzzy find
+        -- sorter = conf.generic_sorter({}),
         attach_mappings = function(_, map)
             actions.select_default:replace(function(bufnr)
                 local entry = state.get_selected_entry()
