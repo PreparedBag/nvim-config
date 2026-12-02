@@ -493,6 +493,17 @@ return {
                         ".git", "pom.xml", "build.gradle",
                         "build.gradle.kts", "settings.gradle",
                     },
+                    settings = {
+                        java = {
+                            format = {
+                                enabled = true,
+                                settings = {
+                                    url = vim.fn.stdpath("config") .. "/java-format.xml",
+                                    profile = "Default",
+                                },
+                            },
+                        },
+                    },
                 },
                 GOPLS = {
                     cmd = { "gopls" },
