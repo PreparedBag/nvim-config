@@ -9,93 +9,49 @@ return {
         'nvim-telescope/telescope.nvim',
     },
 
-    -- These load the plugin lazily; the real handlers are set in config().
-    keys = {
-        -- { '<Leader>d',   desc = 'Start DAP' },
-        -- { '<Leader>ds',  desc = 'Start Debug Session' },
-        -- { '<Leader>dc',  desc = 'Continue' },
-        -- { '<Leader>dtp', desc = 'Pick Target' },
-        -- { '<Leader>dte', desc = 'Set ELF' },
-        -- { '<Leader>dtf', desc = 'Flash ELF' },
-        -- { '<Leader>dts', desc = 'Start Server' },
-        -- { '<Leader>dtc', desc = 'Stop Server' },
-        -- { '<Leader>dtr', desc = 'Recover Target' },
-        -- { '<Leader>dtt', desc = 'Terminate' },
-        -- { '<Leader>dq',  desc = 'Stop Debug Session' },
-        -- { '<Leader>db',  desc = 'Toggle Breakpoint' },
-    },
-
     config = function()
         local dap = require('dap')
         local dapui = require('dapui')
         local dapvt = require('nvim-dap-virtual-text')
 
-        -- `server` picks the backend: 'jlink' (default when omitted) or 'openocd'.
+        local I, W, E = vim.log.levels.INFO, vim.log.levels.WARN, vim.log.levels.ERROR
+        local function notify(msg, lvl) vim.notify(msg, lvl or I) end
+
+        -- ========================================================================
+        -- 0. TARGETS
+        --    `server` picks the backend: 'jlink' (default) or 'openocd'.
+        --    Anything not set falls back to the backend's defaults below.
+        -- ========================================================================
+        local defaults = {
+            jlink   = { interface = 'SWD', speed = '4000', gdb_port = 2331 },
+            openocd = { speed = '2000', gdb_port = 3333 },
+        }
+
+        -- Fields each backend can't run without.
+        local required = {
+            jlink   = { 'device' },
+            openocd = { 'openocd_cfg' },
+        }
+
         local presets = {
-            ['STM32L433CC'] = {
-                server    = 'jlink',
-                device    = 'STM32L433CC',
-                interface = 'SWD',
-                speed     = '4000',
-                gdb_port  = 2331,
-            },
-            ['STM32G071RB'] = {
+            ['050-merlin-hh'] = { server = 'jlink', device = 'STM32L433CC' },
+            ['061-scavenger'] = { server = 'jlink', device = 'STM32G0B1KB' },
+            ['STM32G071RB']   = {
                 server      = 'openocd',
                 openocd_cfg = { 'interface/stlink.cfg', 'target/stm32g0x.cfg' },
-                interface   = "stlink",
-                speed       = '2000',
-                gdb_port    = 3333,
             },
-            -- Add more to enable the picker, e.g.:
-            -- ['NAME'] = {
-            --     server = 'jlink',
-            --     device = 'DEVICE',
-            --     interface = 'SWD',
-            --     speed = '4000',
-            --     gdb_port = 2331,
-            -- },
+            -- ['NAME'] = { server = 'jlink', device = 'DEVICE' },  -- speed/port optional
         }
 
         local active = nil       -- resolved config table
         local selected_elf = nil -- path to ELF being debugged
-        local I, W, E = vim.log.levels.INFO, vim.log.levels.WARN, vim.log.levels.ERROR
-        local function notify(msg, lvl) vim.notify(msg, lvl or I) end
 
         -- GDB server job state (shared by flash/recover/start/stop below)
-        local jlink_job = nil
+        local server_job = nil
         local server_ready = false
-
-        -- Resolve `active`: project file > single preset > picker.
-        local function resolve_config(cb)
-            if active then
-                if cb then cb() end
-                return
-            end
-
-            local project_dap = require('config.project').section('dap')
-            local available = project_dap or presets
-
-            local names = vim.tbl_keys(available)
-            if #names == 1 then
-                active = available[names[1]]
-                notify('DAP config: ' .. names[1])
-                if cb then cb() end
-                return
-            end
-
-            table.sort(names)
-
-            vim.ui.select(names, { prompt = 'Debug Target: ' }, function(choice)
-                if not choice then return end
-                active = available[choice]
-                notify('DAP config: ' .. choice)
-                if cb then cb() end
-            end)
-        end
 
         -- ========================================================================
         -- 1. BACKENDS  (J-Link / OpenOCD)
-        --    Each returns the commands for: GDB server, flash, recover.
         --    flash_cmd / recover_cmd return: cmd, cleanup_fn (or nil on failure)
         -- ========================================================================
         local function jlink_exe(cfg, script_path, script_body)
@@ -113,10 +69,10 @@ return {
 
         local function openocd_base(cfg)
             local cmd = { 'openocd' }
-            for _, file in ipairs(cfg.openocd_cfg or {}) do
+            for _, file in ipairs(cfg.openocd_cfg) do
                 vim.list_extend(cmd, { '-f', file })
             end
-            if cfg.speed and cfg.speed ~= '' then
+            if cfg.speed ~= '' then
                 vim.list_extend(cmd, { '-c', 'adapter speed ' .. cfg.speed })
             end
             return cmd
@@ -179,13 +135,12 @@ return {
         }
 
         local function backend()
-            local name = (active and active.server) or 'jlink'
-            return backends[name] or backends.jlink
+            return backends[active and active.server or 'jlink']
         end
 
         -- True if the probe is held by a running server that won't share it.
         local function probe_busy(be)
-            if be.exclusive and jlink_job then
+            if be.exclusive and server_job then
                 notify(be.label .. ' server is using the probe — stop it first (<Leader>dq)', W)
                 return true
             end
@@ -193,7 +148,59 @@ return {
         end
 
         -- ========================================================================
-        -- 2. STATE  (single source of truth)
+        -- 2. CONFIG RESOLUTION  (project file > single preset > picker)
+        -- ========================================================================
+
+        -- Fill in backend defaults and check required fields. Returns cfg or nil.
+        local function normalize(name, raw)
+            local server = raw.server or 'jlink'
+            if not defaults[server] then
+                notify(('DAP config %s: unknown server "%s"'):format(name, server), E)
+                return nil
+            end
+
+            local cfg = vim.tbl_extend('force', defaults[server], raw, { server = server })
+            cfg.speed = tostring(cfg.speed) -- allow speed = 4000 or '4000'
+
+            for _, key in ipairs(required[server]) do
+                if cfg[key] == nil then
+                    notify(('DAP config %s: missing "%s"'):format(name, key), E)
+                    return nil
+                end
+            end
+            return cfg
+        end
+
+        local function resolve_config(cb)
+            if active then
+                if cb then cb() end
+                return
+            end
+
+            local available = require('config.project').section('dap') or presets
+
+            local function activate(name)
+                local cfg = normalize(name, available[name])
+                if not cfg then return false end
+                active = cfg
+                notify(('DAP config: %s (%s)'):format(name, backends[cfg.server].label))
+                return true
+            end
+
+            local names = vim.tbl_keys(available)
+            if #names == 1 then
+                if activate(names[1]) and cb then cb() end
+                return
+            end
+
+            table.sort(names)
+            vim.ui.select(names, { prompt = 'Debug Target: ' }, function(choice)
+                if choice and activate(choice) and cb then cb() end
+            end)
+        end
+
+        -- ========================================================================
+        -- 3. STATE  (single source of truth)
         --    active/inactive = dap.session()  |  running/paused = listeners
         -- ========================================================================
         local running = false
@@ -205,19 +212,18 @@ return {
 
         -- --- Visual: dapui window titles + REPL state label --------------------
         local titles = {
-            dapui_scopes = 'SCOPES',
+            dapui_scopes      = 'SCOPES',
             dapui_breakpoints = 'BREAKPOINTS',
-            dapui_stacks = 'STACKS',
-            dapui_watches = 'WATCHES',
-            dapui_console = 'CONSOLE',
-            ['dap-repl'] = 'REPL',
+            dapui_stacks      = 'STACKS',
+            dapui_watches     = 'WATCHES',
+            dapui_console     = 'CONSOLE',
+            ['dap-repl']      = 'REPL',
         }
-        local function is_repl(ft) return ft == 'dap-repl' end
 
         local function winbar_for(ft)
             local base = titles[ft]
             if not base then return nil end
-            if not is_repl(ft) then
+            if ft ~= 'dap-repl' then
                 return '%=%#DapWinBar# ' .. base .. ' %*%='
             end
             local s = state()
@@ -233,13 +239,12 @@ return {
         local function style_win(win)
             if not vim.api.nvim_win_is_valid(win) then return end
             local buf = vim.api.nvim_win_get_buf(win)
-            local ft = vim.bo[buf].filetype
-            local wb = winbar_for(ft)
+            local wb = winbar_for(vim.bo[buf].filetype)
             if not wb then return end
             local opt = vim.api.nvim_set_option_value
             opt('winbar', wb, { win = win })
             opt('winhighlight', 'WinBar:CursorLine,WinBarNC:CursorLine', { win = win })
-            for _, o in ipairs({ 'cursorline', 'number', 'relativenumber' }) do
+            for _, o in ipairs({ 'cursorline', 'cursorcolumn', 'number', 'relativenumber' }) do
                 opt(o, false, { win = win })
             end
             opt('signcolumn', 'no', { win = win })
@@ -247,14 +252,6 @@ return {
 
         vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinEnter', 'FileType' }, {
             callback = function() style_win(vim.api.nvim_get_current_win()) end,
-        })
-
-        vim.api.nvim_create_autocmd("FileType", {
-            pattern = { "dapui_scopes", "dapui_breakpoints", "dapui_stacks", "dapui_watches", "dapui_repl", "dapui_console" },
-            callback = function()
-                vim.opt_local.cursorline = false
-                vim.opt_local.cursorcolumn = false
-            end,
         })
 
         -- Re-read truth and repaint everything. Scheduled so dap.session()
@@ -279,16 +276,17 @@ return {
 
         local theme = require("after.theme-utils")
         theme.on_colorscheme(function()
-            vim.api.nvim_set_hl(0, "DapWinBar", { fg = hl_fg("Title"), bold = true })
-            vim.api.nvim_set_hl(0, "DapUIWindowSeparator", { fg = "none", bg = "none" })
+            vim.api.nvim_set_hl(0, 'DapWinBar', { fg = hl_fg('Title'), bold = true })
+            vim.api.nvim_set_hl(0, 'DapUIWindowSeparator', { fg = 'none', bg = 'none' })
             vim.api.nvim_set_hl(0, 'DapStateRun', { fg = COL.run, bold = true })
             vim.api.nvim_set_hl(0, 'DapStatePause', { fg = COL.pause, bold = true })
-            vim.api.nvim_set_hl(0, 'DapStateOff', { fg = hl_fg("Title"), bold = true })
+            vim.api.nvim_set_hl(0, 'DapStateOff', { fg = hl_fg('Title'), bold = true })
         end)
 
         -- --- State listeners (the actual sync) --------------------------------
         local function mark(v)
-            running = v; refresh()
+            running = v
+            refresh()
         end
 
         dap.listeners.after.event_initialized['ui'] = function() mark(true) end
@@ -304,9 +302,8 @@ return {
             dap.listeners.after[req]['ui'] = function() mark(true) end
         end
 
-
         -- ========================================================================
-        -- dap-virtual-text
+        -- 4. dap-virtual-text
         -- ========================================================================
         dapvt.setup({
             enabled = true,
@@ -325,7 +322,7 @@ return {
         })
 
         -- ========================================================================
-        -- dap-ui  (controls disabled -> no button row; state shown in winbar)
+        -- 5. dap-ui  (controls disabled -> no button row; state shown in winbar)
         -- ========================================================================
         dapui.setup({
             icons = { expanded = '▾', collapsed = '▸', current_frame = '▸' },
@@ -338,7 +335,7 @@ return {
                 toggle = 't',
             },
             element_mappings = {},
-            expand_lines = vim.fn.has('nvim-0.7') == 1,
+            expand_lines = true,
             layouts = {
                 {
                     elements = {
@@ -383,7 +380,7 @@ return {
         end
 
         -- ========================================================================
-        -- Signs
+        -- 6. Signs
         -- ========================================================================
         vim.fn.sign_define('DapBreakpoint', { text = '🔴', texthl = 'DapBreakpoint' })
         vim.fn.sign_define('DapBreakpointCondition', { text = '🟡', texthl = 'DapBreakpoint' })
@@ -392,7 +389,9 @@ return {
         vim.fn.sign_define('DapLogPoint', { text = '📝', texthl = 'DapLogPoint' })
 
         -- ========================================================================
-        -- Adapter + configuration (address/port pulled from `active` at launch)
+        -- 7. Adapter + configuration (port pulled from `active` at launch)
+        --    The GDB server is started by start_server(), not by cpptools,
+        --    so no debugServerPath / serverStarted here.
         -- ========================================================================
         dap.adapters.cppdbg = {
             id = 'cppdbg',
@@ -416,22 +415,17 @@ return {
                 targetArchitecture = 'arm',
                 miDebuggerPath = 'gdb-multiarch',
                 miDebuggerServerAddress = function()
-                    return 'localhost:' .. tostring((active and active.gdb_port) or 2331)
+                    return 'localhost:' .. active.gdb_port
                 end,
-                debugServerPath = '',
-                debugServerArgs = '',
-                serverStarted = 'Waiting for GDB connection',
                 filterStderr = true,
                 filterStdout = false,
-                serverLaunchTimeout = 5000,
                 externalConsole = false,
                 setupCommands = {
                     { text = '-enable-pretty-printing', description = 'Pretty print', ignoreFailures = true },
                     { text = '-gdb-set mi-async on',    description = 'Async',        ignoreFailures = true },
                 },
-                -- Runs AFTER the remote connection (miDebuggerServerAddress)
-                -- is actually established — setupCommands can fire too early
-                -- for `monitor` to be recognized yet.
+                -- Runs AFTER the remote connection is established — setupCommands
+                -- can fire too early for `monitor` to be recognized yet.
                 -- A function so the reset command follows the active backend
                 -- (nvim-dap only resolves functions on top-level fields).
                 postRemoteConnectCommands = function()
@@ -446,11 +440,9 @@ return {
             },
         }
         dap.configurations.cpp = dap.configurations.c
-        dap.defaults.fallback.force_external_terminal = false
-        dap.defaults.fallback.external_terminal = nil
 
         -- ========================================================================
-        -- ELF picker (Telescope)
+        -- 8. ELF picker (Telescope)
         -- ========================================================================
         local function select_elf(cb)
             require('telescope.builtin').find_files({
@@ -475,7 +467,7 @@ return {
         end
 
         -- ========================================================================
-        -- Flash (independent of the debug session)
+        -- 9. Flash (independent of the debug session)
         -- ========================================================================
         local function flash_elf()
             if not active then
@@ -503,7 +495,9 @@ return {
             notify('Flashing ' .. selected_elf .. '...')
             local out = {}
             local function collect(_, d)
-                for _, l in ipairs(d or {}) do if l ~= '' then table.insert(out, l) end end
+                for _, l in ipairs(d or {}) do
+                    if l ~= '' then table.insert(out, l) end
+                end
             end
 
             vim.fn.jobstart(cmd, {
@@ -522,16 +516,25 @@ return {
         end
 
         -- ========================================================================
-        -- GDB Server: start (auto-launch) / stop (ordered teardown)
+        -- 10. GDB Server + session lifecycle
         -- ========================================================================
+
+        -- Start a debug session against the running GDB server.
+        -- No dap.continue() here: calling it while the session is still
+        -- starting makes nvim-dap show its "Session active" picker.
+        -- Instead, resume once on the first stop (the reset/halt from
+        -- postRemoteConnectCommands); later stops are real breakpoints.
         local function launch_session()
-            if dap.session() then return end -- already attached
+            if dap.session() then return end
+            dap.listeners.after.event_stopped['autostart'] = function()
+                dap.listeners.after.event_stopped['autostart'] = nil
+                dap.continue()
+            end
             dap.run(dap.configurations.c[1])
-            dap.continue()
         end
 
         local function start_server()
-            if jlink_job then
+            if server_job then
                 notify('GDB Server already running')
                 return
             end
@@ -563,7 +566,7 @@ return {
                 end
             end
 
-            jlink_job = vim.fn.jobstart(cmd, {
+            server_job = vim.fn.jobstart(cmd, {
                 on_stdout = function(_, data) check_ready(data) end,
                 on_stderr = function(_, data)
                     check_ready(data)
@@ -572,10 +575,12 @@ return {
                         local wanted = not be.stderr_filter or l:match(be.stderr_filter)
                         if l ~= '' and wanted then table.insert(lines, l) end
                     end
-                    if #lines > 0 then notify(be.label .. ': ' .. table.concat(lines, '\n'), W) end
+                    if #lines > 0 then
+                        notify(be.label .. ': ' .. table.concat(lines, '\n'), W)
+                    end
                 end,
                 on_exit = function(_, code)
-                    jlink_job = nil
+                    server_job = nil
                     server_ready = false
                     -- server died: tear down any dangling session so state clears
                     if dap.session() then pcall(dap.terminate) end
@@ -584,8 +589,8 @@ return {
                 end,
             })
 
-            if not jlink_job or jlink_job <= 0 then
-                jlink_job = nil
+            if not server_job or server_job <= 0 then
+                server_job = nil
                 notify('Failed to start GDB Server (' .. cmd[1] .. ')', E)
             else
                 notify('Starting ' .. be.label .. ' GDB Server...')
@@ -593,32 +598,17 @@ return {
         end
 
         local function kill_server()
-            if jlink_job then
-                pcall(vim.fn.jobstop, jlink_job); jlink_job = nil
+            if server_job then
+                pcall(vim.fn.jobstop, server_job)
+                server_job = nil
             end
             server_ready = false
-        end
-
-        -- Terminate the session, then kill the server once it's gone.
-        -- Doesn't touch the chip's run state at all — if it ends up halted,
-        -- <Leader>dtr recovers it explicitly.
-        local function stop_server()
-            if dap.session() then
-                dap.terminate(nil, nil, function() vim.schedule(kill_server) end)
-                vim.defer_fn(function()
-                    if jlink_job then
-                        pcall(dap.close) -- terminate never confirmed; drop our reference to it
-                        kill_server()
-                    end
-                end, 1500) -- safety net
-            else
-                kill_server()
-            end
         end
 
         -- Full teardown for <Leader>dq
         local function teardown()
             local function finish()
+                dap.listeners.after.event_stopped['autostart'] = nil
                 pcall(dap.close) -- no-op if the session already closed itself
                 pcall(dapui.close)
                 pcall(function() dap.repl.close() end)
@@ -636,8 +626,7 @@ return {
             end
         end
 
-        -- Manual recover: reset + resume, no erase/reflash. Only ever run
-        -- explicitly via <Leader>dtr.
+        -- Manual recover: reset + resume, no erase/reflash.
         local function recover_target()
             if not active then
                 resolve_config(recover_target)
@@ -663,28 +652,33 @@ return {
             })
         end
 
-        -- True restart: end the current cppdbg/gdb session and relaunch a
-        -- fresh one against the SAME still-running GDB server. This goes
-        -- through the full launch sequence again — including
-        -- postRemoteConnectCommands' reset — which is the one path
-        -- that's proven reliable. (Sending `monitor reset` ad-hoc through the
-        -- live REPL is not: cppdbg's evaluate handler tries to treat it as a
-        -- variable first, which fails, and the fallback to running it as a
-        -- raw command doesn't land consistently.)
+        -- True restart: end the current session and relaunch a fresh one
+        -- against the SAME still-running GDB server, so the full launch
+        -- sequence (including postRemoteConnectCommands' reset) runs again.
+        -- Relaunch waits for the terminate/disconnect event: the terminate
+        -- callback can fire while dap.session() still points at the old one.
         local function restart_target()
-            if not jlink_job then
+            if not server_job then
                 notify('No GDB server running — use <Leader>ds', W)
                 return
             end
-            if dap.session() then
-                dap.terminate(nil, nil, function() vim.schedule(launch_session) end)
-            else
+            if not dap.session() then
                 launch_session()
+                return
             end
+
+            local function relaunch()
+                dap.listeners.after.event_terminated['restart'] = nil
+                dap.listeners.after.disconnect['restart'] = nil
+                vim.schedule(launch_session)
+            end
+            dap.listeners.after.event_terminated['restart'] = relaunch
+            dap.listeners.after.disconnect['restart'] = relaunch
+            dap.terminate()
         end
 
         -- ========================================================================
-        -- Extract the expression under the cursor (word + . -> [] chains)
+        -- 11. Expression under the cursor (word + . -> [] chains)
         -- ========================================================================
         local function expr_under_cursor()
             local line = vim.fn.getline('.')
@@ -699,13 +693,13 @@ return {
             while start > 0 and line:sub(start, start):match('[%w_%.%->%[%]]') do
                 start = start - 1
             end
-            if start == 0 then start = 1 else start = start + 1 end
+            start = start + 1
 
             return line:sub(start, finish - 1)
         end
 
         -- ========================================================================
-        -- Keymaps
+        -- 12. Keymaps
         -- ========================================================================
         local function map(lhs, rhs, desc)
             vim.keymap.set('n', lhs, rhs, { noremap = true, silent = true, desc = desc })
@@ -714,12 +708,11 @@ return {
         -- Target / session lifecycle
         map('<Leader>ds', start_server, 'Start Debug Session')
         map('<Leader>dtp', function()
-            active = nil; resolve_config()
+            active = nil
+            resolve_config()
         end, 'Pick Target')
         map('<Leader>dte', function() select_elf() end, 'Set ELF')
         map('<Leader>dtf', flash_elf, 'Flash ELF')
-        -- map('<Leader>dts', start_server, 'Start Server')
-        -- map('<Leader>dtc', stop_server, 'Stop Server')
         map('<Leader>dtr', recover_target, 'Recover Target')
         map('<Leader>dtt', dap.terminate, 'Terminate')
         map('<Leader>dq', teardown, 'Stop Debug Session')
@@ -771,15 +764,13 @@ return {
         map('<Leader>du', function()
             local open = false
             for _, win in ipairs(vim.api.nvim_list_wins()) do
-                if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)):match('DAP') then
+                if titles[vim.bo[vim.api.nvim_win_get_buf(win)].filetype] then
                     open = true
                     break
                 end
             end
-            if open then
-                dapui.close()
-            else
-                dapui.close()
+            dapui.close()
+            if not open then
                 vim.defer_fn(function()
                     dapui.open({ reset = true })
                     vim.schedule(function() vim.cmd('wincmd =') end)
@@ -787,7 +778,7 @@ return {
             end
         end, 'Toggle UI')
 
-        -- Jump to watches winow (toggle back)
+        -- Jump to watches window (toggle back)
         map('<Leader>ww', function()
             if vim.bo.filetype == 'dapui_watches' then
                 if vim.g.dap_return_win and vim.api.nvim_win_is_valid(vim.g.dap_return_win) then
@@ -798,8 +789,7 @@ return {
             end
             vim.g.dap_return_win = vim.api.nvim_get_current_win()
             for _, win in ipairs(vim.api.nvim_list_wins()) do
-                local ft = vim.bo[vim.api.nvim_win_get_buf(win)].filetype
-                if ft == 'dapui_watches' then
+                if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == 'dapui_watches' then
                     vim.api.nvim_set_current_win(win)
                     return
                 end
