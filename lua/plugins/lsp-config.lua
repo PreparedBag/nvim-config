@@ -1,4 +1,5 @@
 local tabout_on = true
+local autocomplete_on = true
 
 local function raw(keys)
     return vim.api.nvim_replace_termcodes(keys, true, false, true)
@@ -42,6 +43,17 @@ return {
                     vim.notify("Tabout " .. (tabout_on and "enabled" or "disabled"), vim.log.levels.INFO)
                 end,
                 desc = "Toggle Tabout",
+            },
+            {
+                "<leader>lt",
+                function()
+                    autocomplete_on = not autocomplete_on
+                    if not autocomplete_on then
+                        require("blink.cmp").hide()
+                    end
+                    vim.notify("Autocomplete " .. (autocomplete_on and "enabled" or "disabled"), vim.log.levels.INFO)
+                end,
+                desc = "Toggle Autocomplete",
             },
         },
         opts = {
@@ -112,7 +124,10 @@ return {
                 nerd_font_variant = 'mono'
             },
             completion = {
-                documentation = { auto_show = true }
+                menu = {
+                    auto_show = function() return autocomplete_on end,
+                },
+                documentation = { auto_show = true },
             },
             sources = {
                 default = function(ctx)
